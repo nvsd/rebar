@@ -7,14 +7,6 @@ import Network
 import Observation
 import OSLog
 
-/// The TV Rebar is paired with, remembered between launches.
-struct PairedTV: Codable, Equatable {
-    /// The Bonjour service name, used to find the TV again if its address changes.
-    var serviceName: String
-    var displayName: String
-    var host: String
-}
-
 /// Owns pairing and the connection that carries button presses.
 @MainActor
 @Observable
@@ -38,9 +30,13 @@ final class RemoteController {
 
     let browser = TVBrowser()
 
-    private(set) var pairedTV: PairedTV? {
-        didSet { Self.savePairedTV(pairedTV) }
+    private var store: PairedTVStore {
+        didSet { store.save() }
     }
+    var pairedTVs: [PairedTV] { store.tvs }
+    var pairedTV: PairedTV? { store.activeTV }
+    /// Service names of TVs whose certificate was refused, so choosing them offers to re-pair.
+    private(set) var tvsNeedingPairing: Set<String> = []
     /// Non-nil while the pairing screen is showing.
     private(set) var pairing: PairingStep?
     private(set) var lastPressed: RemoteButton?
@@ -69,9 +65,21 @@ final class RemoteController {
     private let log = Logger(subsystem: "com.zacknovosad.rebar", category: "remote")
 
     init() {
-        pairedTV = Self.loadPairedTV()
+        store = PairedTVStore.load()
         watchForWakeAndNetworkChanges()
         connect()
+    }
+
+    func needsPairing(_ tv: PairedTV) -> Bool {
+        tvsNeedingPairing.contains(tv.serviceName)
+    }
+
+    func pairedTV(matching found: FoundTV) -> PairedTV? {
+        store.match(serviceName: found.name, resolvedHost: browser.addresses[found.name])
+    }
+
+    func menuTitle(for tv: PairedTV) -> String {
+        store.menuTitle(for: tv)
     }
 
     func press(_ button: RemoteButton) {
@@ -110,17 +118,50 @@ final class RemoteController {
         connect()
     }
 
+    /// Switches the active remote connection to an already-paired TV without re-pairing.
+    func selectTV(_ tv: PairedTV) {
+        guard store.tvs.contains(where: { $0.serviceName == tv.serviceName }) else { return }
+        if pairedTV?.serviceName == tv.serviceName {
+            if connection == .disconnected || connection == .unreachable {
+                reconnectNow()
+            }
+            return
+        }
+        disconnect()
+        store.select(serviceName: tv.serviceName)
+        failedAttempts = 0
+        connect()
+    }
+
+    /// Switches to an already-paired TV picked from discovery, updating its host or Bonjour name if needed.
+    func switchToPairedTV(_ tv: PairedTV, foundTV: FoundTV) {
+        let resolvedHost = browser.addresses[foundTV.name].flatMap { $0.isEmpty ? nil : $0 }
+        if tv.serviceName == tv.host, foundTV.name != tv.serviceName {
+            store.promoteBonjourIdentity(for: tv.serviceName, newServiceName: foundTV.name, host: resolvedHost)
+            if tvsNeedingPairing.remove(tv.serviceName) != nil {
+                tvsNeedingPairing.insert(foundTV.name)
+            }
+        } else if let resolvedHost, resolvedHost != tv.host {
+            store.updateHost(resolvedHost, forServiceName: tv.serviceName)
+        }
+        let updatedTV = store.match(serviceName: foundTV.name, resolvedHost: resolvedHost) ?? tv
+        cancelPairing()
+        selectTV(updatedTV)
+    }
+
     private func connectionLoop() async {
         while !Task.isCancelled, let tv = pairedTV {
             connection = failedAttempts >= 2 ? .unreachable : .connecting
             do {
                 let host = try await hostForNextAttempt(tv)
+                if Task.isCancelled { break }
                 let identity = try await ClientIdentity.load()
+                if Task.isCancelled { break }
                 let session = RemoteConnection()
                 self.session = session
                 log.info("Connecting to \(tv.displayName, privacy: .public) at \(host, privacy: .public)")
                 try await session.run(host: host, identity: identity) { [weak self] in
-                    await self?.didBecomeReady()
+                    await self?.didBecomeReady(for: session, serviceName: tv.serviceName)
                 }
             } catch is CancellationError {
                 break
@@ -128,6 +169,7 @@ final class RemoteController {
                 // The TV keeps refusing Rebar's certificate, which happens when it forgets the pairing.
                 log.error("TLS refused while connecting; the TV may have forgotten this Mac")
                 session = nil
+                tvsNeedingPairing.insert(tv.serviceName)
                 connection = .needsPairing
                 connectionTask = nil
                 return
@@ -144,19 +186,21 @@ final class RemoteController {
         }
     }
 
-    private func didBecomeReady() {
+    private func didBecomeReady(for session: RemoteConnection, serviceName: String) {
+        guard self.session === session else { return }
         failedAttempts = 0
+        tvsNeedingPairing.remove(serviceName)
         connection = .connected
     }
 
     /// Uses the saved address first, then asks Bonjour in case the TV's address changed.
     private func hostForNextAttempt(_ tv: PairedTV) async throws -> String {
-        guard failedAttempts > 0 else { return tv.host }
+        guard failedAttempts > 0, tv.serviceName != tv.host else { return tv.host }
         let service = NWEndpoint.service(name: tv.serviceName, type: TVBrowser.serviceType, domain: "local.", interface: nil)
         guard let host = try? await TVBrowser.resolveHost(service) else { return tv.host }
-        if host != tv.host {
+        if !Task.isCancelled, host != tv.host {
             log.info("\(tv.displayName, privacy: .public) moved to \(host, privacy: .public)")
-            pairedTV?.host = host
+            store.updateHost(host, forServiceName: tv.serviceName)
         }
         return host
     }
@@ -198,6 +242,23 @@ final class RemoteController {
         pairingTask = Task { await runPairing(serviceName: host) { host } }
     }
 
+    /// Starts pairing again for an already-known TV that forgot this Mac.
+    func rePair(_ tv: PairedTV) {
+        pairingTask?.cancel()
+        pairing = .connecting(tv.displayName)
+        pairingTask = Task {
+            await runPairing(serviceName: tv.serviceName, label: tv.displayName) {
+                if tv.serviceName != tv.host {
+                    let service = NWEndpoint.service(name: tv.serviceName, type: TVBrowser.serviceType, domain: "local.", interface: nil)
+                    if let host = try? await TVBrowser.resolveHost(service) {
+                        return host
+                    }
+                }
+                return tv.host
+            }
+        }
+    }
+
     func submitCode(_ code: String) {
         guard case .enteringCode(let name, _) = pairing else { return }
         pairing = .verifying(name)
@@ -218,16 +279,29 @@ final class RemoteController {
         codeContinuation?.resume(returning: nil)
         codeContinuation = nil
         pairingTask?.cancel()
+        browser.start()
         pairing = .choosing
     }
 
-    func forgetTV() {
-        disconnect()
-        pairedTV = nil
-        ClientIdentity.reset()
+    func forgetTV(_ tv: PairedTV? = nil) {
+        guard let target = tv ?? pairedTV else { return }
+        let wasActive = target.serviceName == pairedTV?.serviceName
+        if wasActive {
+            disconnect()
+        }
+        tvsNeedingPairing.remove(target.serviceName)
+        store.remove(serviceName: target.serviceName)
+        if store.tvs.isEmpty {
+            // Only reset the shared certificate once no paired TVs remain.
+            ClientIdentity.reset()
+        } else if wasActive {
+            failedAttempts = 0
+            connect()
+        }
     }
 
-    private func runPairing(serviceName: String, resolve: () async throws -> String) async {
+    private func runPairing(serviceName: String, label: String? = nil, resolve: () async throws -> String) async {
+        let promptName = label ?? serviceName
         var host = "?"
         do {
             host = try await resolve()
@@ -235,10 +309,15 @@ final class RemoteController {
             let identity = try await ClientIdentity.load()
             let clientName = Host.current().localizedName ?? "Mac"
             let tvName = try await PairingSession.pair(host: host, identity: identity, clientName: clientName) { [weak self] previousWasWrong in
-                await self?.waitForCode(name: serviceName, previousWasWrong: previousWasWrong)
+                await self?.waitForCode(name: promptName, previousWasWrong: previousWasWrong)
             }
             disconnect()
-            pairedTV = PairedTV(serviceName: serviceName, displayName: tvName ?? serviceName, host: host)
+            let newTV = PairedTV(serviceName: serviceName, displayName: tvName ?? serviceName, host: host)
+            store.addOrUpdate(newTV, activate: true)
+            tvsNeedingPairing.remove(serviceName)
+            if let activeServiceName = store.activeServiceName {
+                tvsNeedingPairing.remove(activeServiceName)
+            }
             failedAttempts = 0
             connect()
             log.info("Paired with \(serviceName, privacy: .public) at \(host, privacy: .public)")
@@ -250,7 +329,7 @@ final class RemoteController {
             return
         } catch {
             log.error("Pairing with \(serviceName, privacy: .public) at \(host, privacy: .public) failed: \(String(reflecting: error), privacy: .public)")
-            if pairing != nil { pairing = .failed(Self.describe(error, tvName: serviceName)) }
+            if pairing != nil { pairing = .failed(Self.describe(error, tvName: promptName)) }
         }
     }
 
@@ -270,22 +349,6 @@ final class RemoteController {
         await withCheckedContinuation { continuation in
             codeContinuation = continuation
             pairing = .enteringCode(name, previousWasWrong: previousWasWrong)
-        }
-    }
-
-    // MARK: Persistence
-
-    private static let pairedTVKey = "pairedTV"
-
-    private static func loadPairedTV() -> PairedTV? {
-        UserDefaults.standard.data(forKey: pairedTVKey).flatMap { try? JSONDecoder().decode(PairedTV.self, from: $0) }
-    }
-
-    private static func savePairedTV(_ tv: PairedTV?) {
-        if let tv, let data = try? JSONEncoder().encode(tv) {
-            UserDefaults.standard.set(data, forKey: pairedTVKey)
-        } else {
-            UserDefaults.standard.removeObject(forKey: pairedTVKey)
         }
     }
 }

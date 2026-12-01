@@ -50,7 +50,17 @@ private struct ChooseTV: View {
             .fixedSize(horizontal: false, vertical: true)
 
         List(remote.browser.tvs) { tv in
-            Button { remote.pair(with: tv) } label: {
+            let paired = remote.pairedTV(matching: tv)
+            let isActive = paired.map { $0.id == remote.pairedTV?.id } ?? false
+            let needsPairing = paired.map { remote.needsPairing($0) } ?? false
+
+            Button {
+                if let paired, !needsPairing {
+                    remote.switchToPairedTV(paired, foundTV: tv)
+                } else {
+                    remote.pair(with: tv)
+                }
+            } label: {
                 HStack {
                     VStack(alignment: .leading) {
                         Text(tv.name)
@@ -59,13 +69,38 @@ private struct ChooseTV: View {
                         }
                     }
                     Spacer()
-                    if remote.pairedTV?.serviceName == tv.name {
-                        Image(systemName: "checkmark").accessibilityLabel("Paired")
+                    if needsPairing {
+                        Text("Pair again")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    } else if isActive {
+                        Image(systemName: "checkmark")
+                            .accessibilityLabel("Active")
+                    } else if paired != nil {
+                        Text("Paired")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
                 .contentShape(.rect)
             }
             .buttonStyle(.plain)
+            .contextMenu {
+                if let paired {
+                    if !isActive && !needsPairing {
+                        Button("Switch to \(paired.displayName)") {
+                            remote.switchToPairedTV(paired, foundTV: tv)
+                        }
+                    }
+                    Button("Pair Again") {
+                        remote.pair(with: tv)
+                    }
+                    Divider()
+                    Button("Forget \(paired.displayName)", role: .destructive) {
+                        remote.forgetTV(paired)
+                    }
+                }
+            }
         }
         .frame(height: 140)
         .overlay {

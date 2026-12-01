@@ -37,9 +37,7 @@ private struct Controls: View {
         VStack(spacing: 16) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(remote.pairedTV?.displayName ?? "")
-                        .font(.headline)
-                        .lineLimit(1)
+                    TVSwitcher()
                     Label {
                         Text(remote.connectionLabel)
                     } icon: {
@@ -146,7 +144,49 @@ private extension RemoteButton {
     }
 }
 
-// MARK: - More menu
+// MARK: - TV switcher & More menu
+
+private struct TVSwitcher: View {
+    @Environment(RemoteController.self) private var remote
+
+    var body: some View {
+        Menu {
+            Picker("TV", selection: Binding(
+                get: { remote.pairedTV?.id ?? "" },
+                set: { id in
+                    if let tv = remote.pairedTVs.first(where: { $0.id == id }) {
+                        remote.selectTV(tv)
+                    }
+                }
+            )) {
+                ForEach(remote.pairedTVs) { tv in
+                    Text(remote.menuTitle(for: tv)).tag(tv.id)
+                }
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+
+            Divider()
+
+            if let tv = remote.pairedTV, remote.connection == .needsPairing {
+                Button("Pair \(tv.displayName) Again…") {
+                    remote.rePair(tv)
+                }
+            }
+
+            Button("Pair Another TV…") {
+                remote.showPairing()
+            }
+        } label: {
+            Text(remote.pairedTV?.displayName ?? "")
+                .font(.headline)
+                .lineLimit(1)
+        }
+        .font(.headline)
+        .menuStyle(.borderlessButton)
+        .help(remote.pairedTVs.count > 1 ? "Switch TV" : "Manage TVs")
+    }
+}
 
 private struct MoreMenu: View {
     @Environment(RemoteController.self) private var remote
@@ -157,11 +197,31 @@ private struct MoreMenu: View {
         Menu {
             Toggle("Open at Login", isOn: Binding(get: { opensAtLogin }, set: setOpensAtLogin))
             Divider()
-            Button(remote.pairedTV == nil ? "Pair with TV…" : "Pair with a Different TV…") {
+            if remote.pairedTVs.count > 1 {
+                Picker("TV", selection: Binding(
+                    get: { remote.pairedTV?.id ?? "" },
+                    set: { id in
+                        if let tv = remote.pairedTVs.first(where: { $0.id == id }) {
+                            remote.selectTV(tv)
+                        }
+                    }
+                )) {
+                    ForEach(remote.pairedTVs) { tv in
+                        Text(remote.menuTitle(for: tv)).tag(tv.id)
+                    }
+                }
+                .pickerStyle(.inline)
+                .labelsHidden()
+                Divider()
+            }
+            Button(remote.pairedTVs.isEmpty ? "Pair with TV…" : "Pair Another TV…") {
                 remote.showPairing()
             }
             if let tv = remote.pairedTV {
-                Button("Forget \(tv.displayName)") { remote.forgetTV() }
+                if remote.connection == .needsPairing {
+                    Button("Pair \(tv.displayName) Again…") { remote.rePair(tv) }
+                }
+                Button("Forget \(tv.displayName)") { remote.forgetTV(tv) }
             }
             Divider()
             Button("Quit Rebar") { NSApplication.shared.terminate(nil) }
